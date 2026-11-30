@@ -1,9 +1,9 @@
 bl_info = {
     "name": "Color Face Islands from Palette",
     "author": "Blender Tools",
-    "version": (1, 0, 0),
-    "blender": (3, 3, 0),
-    "location": "View3D > Sidebar > Vertex Color",
+    "version": (1, 2, 0),
+    "blender": (5, 0, 0),
+    "location": "View3D / Outliner > Sidebar > Vertex Color",
     "description": "Assign palette colors to connected face islands",
     "category": "Mesh",
 }
@@ -15,6 +15,45 @@ def palette_has_colors(_self, palette):
     return bool(palette.colors)
 
 
+def selected_collection(context):
+    if context.area is None or context.area.type != "OUTLINER":
+        return None
+    collections = [
+        item
+        for item in context.selected_ids
+        if isinstance(item, bpy.types.Collection)
+    ]
+    return collections[0] if len(collections) == 1 else None
+
+
+def collection_mesh_objects(collection):
+    objects = {}
+    for obj in collection.all_objects:
+        if obj.type == "MESH":
+            objects.setdefault(obj.as_pointer(), obj)
+    return list(objects.values())
+
+
+def target_collection(context):
+    if context.area is not None and context.area.type == "OUTLINER":
+        return selected_collection(context)
+    if context.scene.vertex_color_island_target == "COLLECTION":
+        return context.scene.vertex_color_island_collection
+    return None
+
+
+def selected_mesh_objects(context):
+    collection = target_collection(context)
+    if (
+        context.area is not None
+        and context.area.type == "OUTLINER"
+    ) or context.scene.vertex_color_island_target == "COLLECTION":
+        return collection_mesh_objects(collection) if collection else []
+    return [
+        obj for obj in context.selected_objects if obj.type == "MESH"
+    ]
+
+
 class MESH_OT_color_islands_from_palette(bpy.types.Operator):
     """Color each edge-connected face island using the selected palette"""
 
@@ -24,10 +63,7 @@ class MESH_OT_color_islands_from_palette(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return (
-            context.mode == "OBJECT"
-            and any(obj.type == "MESH" for obj in context.selected_objects)
-        )
+        return context.mode == "OBJECT" and bool(selected_mesh_objects(context))
 
     def execute(self, context):
         palette = context.scene.vertex_color_island_palette
@@ -36,16 +72,13 @@ class MESH_OT_color_islands_from_palette(bpy.types.Operator):
             self.report({"ERROR"}, "Choose a palette containing at least one color")
             return {"CANCELLED"}
 
-        mesh_objects = [
-            obj for obj in context.selected_objects if obj.type == "MESH"
-        ]
-        meshes = {}
+        mesh_objects = selected_mesh_objects(context)
+        targets = []
         for obj in mesh_objects:
             mesh = obj.data
-            meshes.setdefault(mesh.as_pointer(), mesh)
+            if not mesh.polygons:
+                continue
 
-        color_attributes = {}
-        for mesh in meshes.values():
             color_attribute = mesh.color_attributes.active_color
             if color_attribute is not None and color_attribute.domain != "CORNER":
                 self.report(
@@ -72,14 +105,59 @@ class MESH_OT_color_islands_from_palette(bpy.types.Operator):
                     ),
                     None,
                 )
-            color_attributes[mesh.as_pointer()] = color_attribute
+            targets.append(
+                {
+                    "object": obj,
+                    "source_mesh": mesh,
+                    "islands": find_face_islands(mesh),
+                }
+            )
 
-        if not any(mesh.polygons for mesh in meshes.values()):
-            self.report({"WARNING"}, "The selected mesh objects have no faces")
+        total_islands = sum(len(target["islands"]) for target in targets)
+        if total_islands == 0:
+            self.report({"WARNING"}, "The target contains no mesh faces")
             return {"CANCELLED"}
 
-        for mesh_pointer, mesh in meshes.items():
-            color_attribute = color_attributes[mesh_pointer]
+        palette_colors = [
+            (color.color[0], color.color[1], color.color[2], 1.0)
+            for color in palette.colors
+        ]
+        unique_palette_colors = []
+        seen_colors = set()
+        for color in palette_colors:
+            color_key = tuple(round(channel * 255) for channel in color[:3])
+            if color_key not in seen_colors:
+                seen_colors.add(color_key)
+                unique_palette_colors.append(color)
+
+        if len(unique_palette_colors) < total_islands:
+            missing_colors = total_islands - len(unique_palette_colors)
+            self.report(
+                {"ERROR"},
+                f"Target has {total_islands} face islands but the palette has "
+                f"only {len(unique_palette_colors)} distinct colors; add at "
+                f"least {missing_colors} more",
+            )
+            return {"CANCELLED"}
+
+        for target in targets:
+            obj = target["object"]
+            mesh = target["source_mesh"]
+            if mesh.users > 1:
+                obj.data = mesh.copy()
+
+            mesh = obj.data
+            color_attribute = mesh.color_attributes.active_color
+            if color_attribute is None:
+                color_attribute = next(
+                    (
+                        attribute
+                        for attribute in mesh.color_attributes
+                        if attribute.domain == "CORNER"
+                        and attribute.data_type in {"FLOAT_COLOR", "BYTE_COLOR"}
+                    ),
+                    None,
+                )
             if color_attribute is None:
                 color_attribute = mesh.color_attributes.new(
                     name="IslandColors",
@@ -91,29 +169,36 @@ class MESH_OT_color_islands_from_palette(bpy.types.Operator):
                 for index, attribute in enumerate(mesh.color_attributes)
                 if attribute == color_attribute
             )
-            color_attributes[mesh_pointer] = color_attribute
 
-        palette_colors = [
-            (color.color[0], color.color[1], color.color[2], 1.0)
-            for color in palette.colors
-        ]
-        total_islands = 0
-        for mesh_pointer, mesh in meshes.items():
-            total_islands += color_mesh_islands(
-                mesh,
-                palette_colors,
-                color_attributes[mesh_pointer],
-            )
+        color_index = 0
+        for target in targets:
+            mesh = target["object"].data
+            color_attribute = mesh.color_attributes.active_color
+            for island in target["islands"]:
+                color = unique_palette_colors[color_index]
+                for face_index in island:
+                    polygon = mesh.polygons[face_index]
+                    for loop_index in polygon.loop_indices:
+                        color_attribute.data[loop_index].color = color
+                color_index += 1
+            mesh.update()
+
+        collection = target_collection(context)
+        target_description = (
+            f"collection '{collection.name}'"
+            if collection is not None
+            else f"{len(targets)} selected mesh object(s)"
+        )
 
         self.report(
             {"INFO"},
-            f"Applied '{palette.name}' to {len(mesh_objects)} selected mesh "
-            f"object(s): {total_islands} face island(s)",
+            f"Applied '{palette.name}' to {total_islands} face island(s) "
+            f"across {len(targets)} mesh object(s) in {target_description}",
         )
         return {"FINISHED"}
 
 
-def color_mesh_islands(mesh, palette_colors, color_attribute):
+def find_face_islands(mesh):
     edge_faces = {}
     for polygon in mesh.polygons:
         vertices = polygon.vertices
@@ -128,7 +213,7 @@ def color_mesh_islands(mesh, palette_colors, color_attribute):
             face_edges[face_index].append(edge_key)
 
     unvisited_faces = set(range(len(mesh.polygons)))
-    island_count = 0
+    islands = []
 
     while unvisited_faces:
         root_face = min(unvisited_faces)
@@ -147,16 +232,9 @@ def color_mesh_islands(mesh, palette_colors, color_attribute):
                         island_faces.append(linked_face)
                         queue.append(linked_face)
 
-        color = palette_colors[island_count % len(palette_colors)]
-        for face_index in island_faces:
-            polygon = mesh.polygons[face_index]
-            for loop_index in polygon.loop_indices:
-                color_attribute.data[loop_index].color = color
+        islands.append(island_faces)
 
-        island_count += 1
-
-    mesh.update()
-    return island_count
+    return islands
 
 
 class VIEW3D_PT_color_islands_from_palette(bpy.types.Panel):
@@ -165,10 +243,6 @@ class VIEW3D_PT_color_islands_from_palette(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "Vertex Color"
-
-    @classmethod
-    def poll(cls, context):
-        return any(obj.type == "MESH" for obj in context.selected_objects)
 
     def draw(self, context):
         layout = self.layout
@@ -180,23 +254,73 @@ class VIEW3D_PT_color_islands_from_palette(bpy.types.Panel):
             if selected_obj.type == "MESH"
         ]
 
+        layout.prop(scene, "vertex_color_island_target", text="Target")
         layout.prop(scene, "vertex_color_island_palette", text="Palette")
-        layout.label(text=f"{len(mesh_objects)} mesh object(s) selected")
 
-        if obj is not None and obj.type == "MESH":
-            color_attribute = obj.data.color_attributes.active_color
-            if color_attribute is None:
-                layout.label(
-                    text="Face Corner color attribute will be selected or created",
-                    icon="INFO",
-                )
+        if scene.vertex_color_island_target == "COLLECTION":
+            layout.prop(
+                scene,
+                "vertex_color_island_collection",
+                text="Collection",
+            )
+            collection = scene.vertex_color_island_collection
+            if collection is None:
+                layout.label(text="Choose a collection", icon="INFO")
             else:
-                layout.label(text=f"Active target: {color_attribute.name}")
+                collection_objects = collection_mesh_objects(collection)
+                layout.label(
+                    text=f"{len(collection_objects)} mesh object(s), including children"
+                )
         else:
-            layout.label(text="Uses each mesh's active color attribute")
+            layout.label(text=f"{len(mesh_objects)} mesh object(s) selected")
+            if obj is not None and obj.type == "MESH":
+                color_attribute = obj.data.color_attributes.active_color
+                if color_attribute is None:
+                    layout.label(
+                        text="Face Corner color attribute will be selected or created",
+                        icon="INFO",
+                    )
+                else:
+                    layout.label(text=f"Active target: {color_attribute.name}")
 
         row = layout.row()
-        row.enabled = scene.vertex_color_island_palette is not None
+        has_target = (
+            scene.vertex_color_island_collection is not None
+            if scene.vertex_color_island_target == "COLLECTION"
+            else bool(mesh_objects)
+        )
+        row.enabled = scene.vertex_color_island_palette is not None and has_target
+        row.operator(
+            MESH_OT_color_islands_from_palette.bl_idname,
+            icon="COLOR",
+        )
+
+
+class OUTLINER_PT_color_islands_from_palette(bpy.types.Panel):
+    bl_label = "Face Island Colors"
+    bl_idname = "OUTLINER_PT_color_islands_from_palette"
+    bl_space_type = "OUTLINER"
+    bl_region_type = "UI"
+    bl_category = "Vertex Color"
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        collection = selected_collection(context)
+
+        layout.prop(scene, "vertex_color_island_palette", text="Palette")
+        if collection is None:
+            layout.label(text="Select exactly one collection", icon="INFO")
+        else:
+            mesh_objects = collection_mesh_objects(collection)
+            layout.label(text=collection.name, icon="OUTLINER_COLLECTION")
+            layout.label(text=f"{len(mesh_objects)} mesh object(s), including children")
+
+        row = layout.row()
+        row.enabled = (
+            collection is not None
+            and scene.vertex_color_island_palette is not None
+        )
         row.operator(
             MESH_OT_color_islands_from_palette.bl_idname,
             icon="COLOR",
@@ -206,12 +330,27 @@ class VIEW3D_PT_color_islands_from_palette(bpy.types.Panel):
 classes = (
     MESH_OT_color_islands_from_palette,
     VIEW3D_PT_color_islands_from_palette,
+    OUTLINER_PT_color_islands_from_palette,
 )
 
 
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
+    bpy.types.Scene.vertex_color_island_target = bpy.props.EnumProperty(
+        name="Target",
+        description="Choose selected mesh objects or a collection",
+        items=(
+            ("OBJECTS", "Selected Objects", "Process selected mesh objects"),
+            ("COLLECTION", "Collection", "Process a collection and its children"),
+        ),
+        default="OBJECTS",
+    )
+    bpy.types.Scene.vertex_color_island_collection = bpy.props.PointerProperty(
+        name="Collection",
+        description="Collection to process, including its child collections",
+        type=bpy.types.Collection,
+    )
     bpy.types.Scene.vertex_color_island_palette = bpy.props.PointerProperty(
         name="Palette",
         description="Palette datablock to use for face islands",
@@ -222,6 +361,8 @@ def register():
 
 def unregister():
     del bpy.types.Scene.vertex_color_island_palette
+    del bpy.types.Scene.vertex_color_island_collection
+    del bpy.types.Scene.vertex_color_island_target
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
 
